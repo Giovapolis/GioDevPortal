@@ -20,8 +20,6 @@ func NewLocal(dir string) (*Local, error) {
 	return &Local{dir: dir}, nil
 }
 
-func (l *Local) Backend() string { return "local" }
-
 func (l *Local) path(key string) (string, error) {
 	clean := filepath.Clean(filepath.FromSlash(key))
 	if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {

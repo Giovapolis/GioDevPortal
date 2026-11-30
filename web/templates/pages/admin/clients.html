@@ -1,61 +1,72 @@
 {{define "content"}}
 <div class="space-y-6">
+  {{if .TempPassword}}
+  <div class="rounded-2xl border border-amber-400/40 bg-amber-400/10 p-6">
+    <h2 class="text-base font-semibold text-amber-200">Contraseña temporal generada</h2>
+    <p class="mt-1 text-xs text-amber-100/80">Se muestra una sola vez y no queda guardada en ningún enlace. Cópiala ahora y compártela por un canal seguro.</p>
+    <div class="mt-3 flex flex-wrap items-center gap-3">
+      <code class="select-all rounded-lg border border-amber-400/40 bg-black/40 px-3 py-2 font-mono text-sm text-amber-100">{{.TempPassword}}</code>
+      <span class="text-xs text-amber-200/80">{{if .TempEmail}}para {{.TempEmail}}{{end}}</span>
+    </div>
+  </div>
+  {{end}}
+
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h2 class="text-lg font-semibold text-slate-900">Clientes</h2>
-      <p class="text-sm text-slate-500">Crea cuentas y gestiona contraseñas temporales.</p>
+      <h2 class="text-lg font-semibold text-white">Clientes</h2>
+      <p class="text-sm text-slate-400">Crea cuentas y gestiona contraseñas temporales.</p>
     </div>
-    <a href="/admin" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">Volver al panel</a>
+    <a href="/admin" class="ghost-button">Volver al panel</a>
   </div>
 
-  <div class="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-    <h3 class="text-base font-semibold text-slate-900">Nuevo cliente</h3>
+  <div class="glass-panel p-6">
+    <h3 class="text-base font-semibold text-white">Nuevo cliente</h3>
     <form method="post" action="/admin/clients" class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <div>
-        <label class="mb-1 block text-sm font-medium text-slate-700">Nombre</label>
-        <input name="name" required class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="Nombre del cliente">
+        <label class="field-label" for="client-name">Nombre</label>
+        <input id="client-name" name="name" required class="field-input" placeholder="Nombre del cliente">
       </div>
       <div>
-        <label class="mb-1 block text-sm font-medium text-slate-700">Correo</label>
-        <input type="email" name="email" required class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" placeholder="cliente@correo.com">
+        <label class="field-label" for="client-email">Correo</label>
+        <input id="client-email" type="email" name="email" required class="field-input" placeholder="cliente@correo.com">
       </div>
       <div class="flex items-end">
-        <button class="w-full rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white hover:bg-primary-700">Crear cliente</button>
+        <button class="neon-button w-full">Crear cliente</button>
       </div>
     </form>
-    <p class="mt-3 text-xs text-slate-500">Se genera una contraseña temporal y se envía por correo. El cliente deberá cambiarla al ingresar.</p>
+    <p class="mt-3 text-xs text-slate-400">Se genera una contraseña temporal y se envía por correo. El cliente deberá cambiarla al ingresar.</p>
   </div>
 
-  <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-    <table class="min-w-full divide-y divide-slate-200 text-sm">
-      <thead class="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
+  <div class="glass-panel overflow-x-auto">
+    <table class="min-w-full divide-y divide-purple-500/10 text-sm">
+      <thead class="bg-purple-950/30 text-left font-mono text-[10px] uppercase tracking-[0.18em] text-purple-300/60">
         <tr>
-          <th class="px-5 py-3">Cliente</th>
-          <th class="px-5 py-3">Correo</th>
-          <th class="px-5 py-3">Creado</th>
-          <th class="px-5 py-3">Estado</th>
+          <th class="px-5 py-3 font-medium">Cliente</th>
+          <th class="px-5 py-3 font-medium">Correo</th>
+          <th class="px-5 py-3 font-medium">Creado</th>
+          <th class="px-5 py-3 font-medium">Estado</th>
           <th class="px-5 py-3"></th>
         </tr>
       </thead>
-      <tbody class="divide-y divide-slate-100">
+      <tbody class="divide-y divide-purple-500/10">
         {{range .Clients}}
-        <tr class="hover:bg-slate-50">
-          <td class="px-5 py-3 font-medium text-slate-900">{{.Name}}</td>
-          <td class="px-5 py-3 text-slate-600">{{.Email}}</td>
-          <td class="px-5 py-3 text-slate-600">{{date .CreatedAt}}</td>
+        <tr class="transition-colors hover:bg-purple-500/5">
+          <td class="px-5 py-3 font-medium text-white">{{.Name}}</td>
+          <td class="px-5 py-3 text-slate-300">{{.Email}}</td>
+          <td class="px-5 py-3 font-mono text-xs text-slate-400">{{date .CreatedAt}}</td>
           <td class="px-5 py-3">
-            {{if eq .MustChangePassword 1}}<span class="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-700">Contraseña temporal</span>{{else}}<span class="rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-medium text-emerald-700">Activo</span>{{end}}
+            {{if eq .MustChangePassword 1}}<span class="rounded-full border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-xs font-medium text-amber-300">Contraseña temporal</span>{{else}}<span class="rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-xs font-medium text-emerald-300">Activo</span>{{end}}
           </td>
           <td class="px-5 py-3 text-right">
-            <form method="post" action="/admin/clients/{{.ID}}/reset-password" onsubmit="return confirm('¿Restablecer la contraseña de {{.Name}}?')">
+            <form method="post" action="/admin/clients/{{.ID}}/reset-password" data-confirm="¿Restablecer la contraseña de este cliente?">
               <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-              <button class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Restablecer contraseña</button>
+              <button class="ghost-button px-3 py-1.5 text-xs">Restablecer contraseña</button>
             </form>
           </td>
         </tr>
         {{else}}
-        <tr><td colspan="5" class="px-5 py-10 text-center text-slate-400">Aún no hay clientes.</td></tr>
+        <tr><td colspan="5" class="px-5 py-10 text-center text-sm text-slate-400">Aún no hay clientes.</td></tr>
         {{end}}
       </tbody>
     </table>

@@ -11,8 +11,13 @@ func (a *App) Router() http.Handler {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
+	// RealIP rewrites RemoteAddr from X-Forwarded-For / X-Real-IP without any
+	// trusted-proxy check, so any client could spoof its address and dodge every
+	// rate limit. It is only safe behind a proxy that overwrites those headers.
+	if a.Cfg.TrustProxy {
+		r.Use(middleware.RealIP)
+	}
+	r.Use(RequestLog)
 	r.Use(middleware.Recoverer)
 	r.Use(SecurityHeaders)
 	r.Use(LimitBody(30 << 20))
@@ -21,6 +26,7 @@ func (a *App) Router() http.Handler {
 	r.Handle("/static/*", http.StripPrefix("/static/", http.FileServer(http.Dir("web/static"))))
 
 	r.Get("/", a.Index)
+	r.Get("/healthz", a.Healthz)
 	r.Get("/login", a.LoginPage)
 	r.With(a.RateLimit(10, 5)).Post("/login", a.Login)
 	r.Get("/forgot-password", a.ForgotPasswordPage)
@@ -33,7 +39,7 @@ func (a *App) Router() http.Handler {
 
 		pr.Post("/logout", a.Logout)
 		pr.Get("/change-password", a.ChangePasswordPage)
-		pr.Post("/change-password", a.ChangePassword)
+		pr.With(a.RateLimit(5, 3)).Post("/change-password", a.ChangePassword)
 		pr.Get("/files/*", a.ServeFile)
 		pr.Get("/payment-proofs/{claimID}", a.ServePaymentProof)
 

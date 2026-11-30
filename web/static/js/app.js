@@ -4,6 +4,51 @@
     return meta ? meta.getAttribute("content") : "";
   }
 
+  // Shared confirmation for destructive forms. Replaces inline onsubmit handlers,
+  // which block a strict Content-Security-Policy.
+  document.addEventListener(
+    "submit",
+    function (event) {
+      var form = event.target;
+      if (!form || !form.getAttribute) return;
+      var message = form.getAttribute("data-confirm");
+      if (message && !window.confirm(message)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true
+  );
+
+  // Surface HTMX failures instead of failing silently.
+  function notify(message) {
+    var el = document.getElementById("client-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "client-toast";
+      el.setAttribute("role", "alert");
+      document.body.appendChild(el);
+    }
+    el.className =
+      "fixed bottom-4 right-4 z-[200] max-w-sm rounded-lg border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-100 backdrop-blur";
+    el.textContent = message;
+    el.style.display = "block";
+    window.clearTimeout(el.hideTimer);
+    el.hideTimer = window.setTimeout(function () {
+      el.style.display = "none";
+    }, 5000);
+  }
+
+  function bindHTMXErrors() {
+    if (typeof document.body === "undefined" || !document.body) return;
+    document.body.addEventListener("htmx:responseError", function () {
+      notify("No se pudo completar la acción. Revisa los datos e inténtalo de nuevo.");
+    });
+    document.body.addEventListener("htmx:sendError", function () {
+      notify("Sin conexión con el servidor. Inténtalo de nuevo.");
+    });
+  }
+
   function initKanban() {
     if (typeof Sortable === "undefined") return;
     document.querySelectorAll("[data-kanban-column]").forEach(function (col) {
@@ -13,6 +58,11 @@
         group: "kanban",
         animation: 150,
         ghostClass: "opacity-50",
+        // Long-press on touch devices so scrolling does not drag a card; the hint
+        // under the board tells the user to do exactly this.
+        delay: 180,
+        delayOnTouchOnly: true,
+        touchStartThreshold: 4,
         onEnd: function (evt) {
           var taskId = evt.item.dataset.taskId;
           var status = evt.to.dataset.status;
@@ -447,6 +497,7 @@
 
   document.addEventListener("DOMContentLoaded", initKanban);
   document.addEventListener("DOMContentLoaded", initCircuitBackground);
+  document.addEventListener("DOMContentLoaded", bindHTMXErrors);
   document.body.addEventListener("htmx:afterSwap", initKanban);
   document.body.addEventListener("htmx:afterSettle", initKanban);
 })();

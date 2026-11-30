@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"database/sql"
+	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -8,9 +10,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"golang.org/x/time/rate"
 
 	"giodevportal/internal/domain"
+	repo "giodevportal/internal/repository/sqlc"
 	"giodevportal/internal/service/auth"
 )
 
@@ -40,7 +44,7 @@ func LimitBody(maxBytes int64) func(http.Handler) http.Handler {
 	}
 }
 
-func (a *App) secureCookies() bool { return a.Cfg.Env == "production" }
+func (a *App) secureCookies() bool { return a.Cfg.IsProduction() }
 
 func (a *App) setAccessCookie(w http.ResponseWriter, token string) {
 	setCookie(w, accessCookie, token, int(a.Auth.AccessTTL().Seconds()), a.secureCookies(), "/")
@@ -58,38 +62,150 @@ func (a *App) clearAuthCookies(w http.ResponseWriter) {
 // Authenticate resolves the user from the access token, transparently refreshing it.
 func (a *App) Authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie(accessCookie); err == nil && c.Value != "" {
-			if claims, err := a.Auth.ParseAccessToken(c.Value); err == nil {
-				if u, err := a.Q.GetUserByID(r.Context(), claims.UserID); err == nil && u.IsActive == 1 {
-					next.ServeHTTP(w, r.WithContext(withUser(r.Context(), &u)))
-					return
-				}
-			}
+		u := a.userFromAccessCookie(r)
+		if u == nil {
+			u = a.userFromRefreshCookie(r, w)
 		}
-
-		if c, err := r.Cookie(refreshCookie); err == nil && c.Value != "" {
-			row, err := a.Q.GetRefreshTokenByHash(r.Context(), auth.HashToken(c.Value))
-			if err == nil && row.Revoked == 0 {
-				exp, ok := domain.ParseTime(row.ExpiresAt)
-				if ok && time.Now().Before(exp) {
-					if u, err := a.Q.GetUserByID(r.Context(), row.UserID); err == nil && u.IsActive == 1 {
-						if at, err := a.Auth.IssueAccessToken(u.ID, u.Role); err == nil {
-							a.setAccessCookie(w, at)
-							next.ServeHTTP(w, r.WithContext(withUser(r.Context(), &u)))
-							return
-						}
-					}
-				}
+		if u == nil {
+			a.clearAuthCookies(w)
+			if r.Header.Get("HX-Request") == "true" {
+				w.Header().Set("HX-Redirect", "/login")
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
-		}
-
-		a.clearAuthCookies(w)
-		if r.Header.Get("HX-Request") == "true" {
-			w.Header().Set("HX-Redirect", "/login")
-			w.WriteHeader(http.StatusUnauthorized)
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
+
+		// A temporary password must be changed before anything else. Without this
+		// gate the redirect issued at login is advisory: the account could use the
+		// whole portal on a password delivered by email.
+		if u.MustChangePassword == 1 && !passwordChangeRoute(r.URL.Path) {
+			if r.Header.Get("HX-Request") == "true" {
+				w.Header().Set("HX-Redirect", "/change-password")
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			http.Redirect(w, r, "/change-password", http.StatusSeeOther)
+			return
+		}
+
+		next.ServeHTTP(w, r.WithContext(withUser(r.Context(), u)))
+	})
+}
+
+// passwordChangeRoute lists the only routes reachable with a temporary password.
+func passwordChangeRoute(path string) bool {
+	return path == "/change-password" || path == "/logout"
+}
+
+// errRefreshReused reports that the presented refresh token had already been
+// spent by a concurrent request; the transaction rolls back.
+var errRefreshReused = errors.New("refresh token already rotated")
+
+// sqlRefreshRevoke spends a refresh token exactly once.
+const sqlRefreshRevoke = `UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0`
+
+// sqlRefreshPrune bounds the table: expired rows older than a month are dropped.
+// Recent revoked rows are kept so a replay is recognisable.
+const sqlRefreshPrune = `DELETE FROM refresh_tokens WHERE user_id = ? AND expires_at < ?`
+
+func (a *App) userFromAccessCookie(r *http.Request) *repo.User {
+	c, err := r.Cookie(accessCookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	claims, err := a.Auth.ParseAccessToken(c.Value)
+	if err != nil {
+		return nil
+	}
+	u, err := a.Q.GetUserByID(r.Context(), claims.UserID)
+	if err != nil || u.IsActive != 1 {
+		return nil
+	}
+	// A password change (or reset) bumps users.updated_at, which retires every
+	// access token issued before it instead of waiting up to 15 minutes.
+	if claims.IssuedAt != nil {
+		if changedAt, ok := domain.ParseTime(u.UpdatedAt); ok && claims.IssuedAt.Before(changedAt) {
+			return nil
+		}
+	}
+	return &u
+}
+
+// userFromRefreshCookie refreshes the session. The refresh token is single-use:
+// it is revoked and replaced, so a stolen token stops working after first use.
+func (a *App) userFromRefreshCookie(r *http.Request, w http.ResponseWriter) *repo.User {
+	c, err := r.Cookie(refreshCookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	row, err := a.Q.GetRefreshTokenByHash(r.Context(), auth.HashToken(c.Value))
+	if err != nil || row.Revoked != 0 {
+		return nil
+	}
+	exp, ok := domain.ParseTime(row.ExpiresAt)
+	if !ok || !time.Now().Before(exp) {
+		return nil
+	}
+	u, err := a.Q.GetUserByID(r.Context(), row.UserID)
+	if err != nil || u.IsActive != 1 {
+		return nil
+	}
+
+	raw, err := auth.GenerateToken()
+	if err != nil {
+		return nil
+	}
+	now := time.Now()
+	err = a.withTx(r.Context(), func(tx *sql.Tx, q *repo.Queries) error {
+		if _, err := q.CreateRefreshToken(r.Context(), repo.CreateRefreshTokenParams{
+			UserID:    u.ID,
+			TokenHash: auth.HashToken(raw),
+			ExpiresAt: now.Add(a.Auth.RefreshTTL()).UTC().Format(time.RFC3339),
+			CreatedAt: domain.Now(),
+		}); err != nil {
+			return err
+		}
+		// Only the first request presenting this token may rotate it.
+		res, err := tx.ExecContext(r.Context(), sqlRefreshRevoke, row.ID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return errRefreshReused
+		}
+		_, _ = tx.ExecContext(r.Context(), sqlRefreshPrune, u.ID, now.Add(-30*24*time.Hour).UTC().Format(time.RFC3339))
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, errRefreshReused) {
+			log.Printf("[auth] rotate refresh user=%d: %v", u.ID, err)
+		}
+		return nil
+	}
+
+	at, err := a.Auth.IssueAccessToken(u.ID, u.Role)
+	if err != nil {
+		return nil
+	}
+	a.setAccessCookie(w, at)
+	a.setRefreshCookie(w, raw)
+	return &u
+}
+
+// RequestLog records method, path, status and duration. Only the path is logged:
+// query strings carry one-time secrets such as password-reset tokens.
+func RequestLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		start := time.Now()
+		next.ServeHTTP(ww, r)
+		log.Printf("[req] %s %s %d %dB %s", r.Method, r.URL.Path, ww.Status(), ww.BytesWritten(), time.Since(start).Round(time.Millisecond))
 	})
 }
 
@@ -134,7 +250,7 @@ func (a *App) CSRF(next http.Handler) http.Handler {
 				sent = r.FormValue("csrf_token")
 			}
 			if sent == "" || sent != token {
-				log.Printf("[csrf] rejected %s %s (sent=%q)", r.Method, r.URL.Path, sent)
+				log.Printf("[csrf] rejected %s %s", r.Method, r.URL.Path)
 				http.Error(w, "Token CSRF inválido o ausente", http.StatusForbidden)
 				return
 			}
@@ -197,6 +313,12 @@ func (l *ipLimiter) allow(key string) bool {
 	}
 	v.lastSeen = time.Now()
 	return v.limiter.Allow()
+}
+
+// newForgotLimiter throttles password-reset emails per address: three per minute
+// with a burst of two, so one account cannot be flooded.
+func newForgotLimiter() *ipLimiter {
+	return newIPLimiter(rate.Limit(3.0/60.0), 2)
 }
 
 // RateLimit returns middleware limiting requests per client IP.

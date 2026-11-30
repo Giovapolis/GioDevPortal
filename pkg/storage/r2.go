@@ -43,8 +43,6 @@ func NewR2(ctx context.Context, cfg R2Config) (*R2, error) {
 	return &R2{client: client, presigner: s3.NewPresignClient(client), bucket: cfg.Bucket}, nil
 }
 
-func (r *R2) Backend() string { return "r2" }
-
 func (r *R2) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
 	_, err := r.client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket:        aws.String(r.bucket),
@@ -67,11 +65,15 @@ func (r *R2) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	return out.Body, nil
 }
 
+// presignTTL is deliberately short: the URL is a bearer token that works without
+// our authorization, so a leaked link must stop working almost immediately.
+const presignTTL = 2 * time.Minute
+
 func (r *R2) URL(ctx context.Context, key string) (string, error) {
 	out, err := r.presigner.PresignGetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(r.bucket),
 		Key:    aws.String(key),
-	}, s3.WithPresignExpires(time.Hour))
+	}, s3.WithPresignExpires(presignTTL))
 	if err != nil {
 		return "", err
 	}

@@ -49,7 +49,7 @@ CREATE TABLE proposed_tasks (
     srs_version_id INTEGER REFERENCES srs_versions(id) ON DELETE SET NULL,
     ai_title TEXT NOT NULL,
     ai_description TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     created_at TEXT NOT NULL
 );
 
@@ -170,7 +170,7 @@ CREATE TABLE srs_requests (
     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     content TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     admin_note TEXT NOT NULL DEFAULT '',
     srs_version_id INTEGER REFERENCES srs_versions(id) ON DELETE SET NULL,
     reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -198,3 +198,15 @@ CREATE TABLE srs_proposals (
 CREATE INDEX idx_payment_claims_project ON payment_claims(project_id, status);
 CREATE INDEX idx_srs_requests_project ON srs_requests(project_id, status);
 CREATE INDEX idx_srs_proposals_project ON srs_proposals(project_id, status);
+
+-- Kept in sync with migration 000004_integrity so a database created from this
+-- file matches one built by the migrations.
+-- (The projects.currency = 'MXN' triggers only exist in that migration: sqlc uses
+-- this file for type inference only.)
+CREATE INDEX idx_resources_r2_key ON resources(r2_key);
+CREATE INDEX idx_srs_versions_project_version ON srs_versions(project_id, version);
+CREATE INDEX idx_payment_claims_billing ON payment_claims(billing_id);
+CREATE INDEX idx_refresh_tokens_user ON refresh_tokens(user_id);
+CREATE INDEX idx_password_resets_user ON password_resets(user_id);
+CREATE INDEX idx_events_project_created ON project_events(project_id, created_at DESC);
+CREATE INDEX idx_deliverables_project_sprint ON deliverables(project_id, is_accepted, sprint_num DESC);

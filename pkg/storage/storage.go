@@ -10,5 +10,4 @@ type Store interface {
 	Open(ctx context.Context, key string) (io.ReadCloser, error)
 	URL(ctx context.Context, key string) (string, error)
 	Delete(ctx context.Context, key string) error
-	Backend() string
 }

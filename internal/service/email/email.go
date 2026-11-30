@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
@@ -30,9 +31,12 @@ type resendRequest struct {
 	HTML    string   `json:"html"`
 }
 
-// SendPasswordReset sends a reset link. Without an API key it logs the link (dev mode).
+// SendPasswordReset sends a reset link. Without an API key it logs the request
+// (never the link) and the caller shows the token to the user some other way.
 func (s *Service) SendPasswordReset(ctx context.Context, to, name, link string) error {
 	subject := "Restablece tu contraseña - GioDevPortal"
+	// Every interpolated value is escaped: a client name is admin-supplied data and
+	// must not be able to inject markup or links into a legitimate email.
 	html := fmt.Sprintf(`
 <div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:24px">
   <h2 style="color:#0f172a">Hola %s</h2>
@@ -40,10 +44,11 @@ func (s *Service) SendPasswordReset(ctx context.Context, to, name, link string) 
   <p><a href="%s" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none">Restablecer contraseña</a></p>
   <p style="color:#64748b;font-size:13px">El enlace expira en 1 hora. Si no solicitaste esto, ignora este correo.</p>
   <p style="color:#94a3b8;font-size:12px;word-break:break-all">%s</p>
-</div>`, name, link, link)
+</div>`, html.EscapeString(name), html.EscapeString(link), html.EscapeString(link))
 
 	if !s.Enabled() {
-		log.Printf("[email:dev] password reset for %s -> %s", to, link)
+		// Never log the token: anyone reading logs could take over the account.
+		log.Printf("[email:disabled] password reset requested for %s (link withheld from logs)", to)
 		return nil
 	}
 
@@ -76,10 +81,12 @@ func (s *Service) SendWelcome(ctx context.Context, to, name, tempPassword string
   <p>Correo: <strong>%s</strong><br/>Contraseña temporal: <code style="background:#f1f5f9;padding:4px 8px;border-radius:6px">%s</code></p>
   <p><a href="%s/login" style="display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;border-radius:8px;text-decoration:none">Ingresar</a></p>
   <p style="color:#64748b;font-size:13px">Por seguridad se te pedirá cambiar la contraseña al ingresar.</p>
-</div>`, name, to, tempPassword, loginURL)
+</div>`, html.EscapeString(name), html.EscapeString(to), html.EscapeString(tempPassword), html.EscapeString(loginURL))
 
 	if !s.Enabled() {
-		log.Printf("[email:dev] welcome for %s temp password=%s", to, tempPassword)
+		// The one-time password is shown once in the admin UI; logging it would
+		// leave a usable credential in plain text.
+		log.Printf("[email:disabled] welcome for %s (temporary password withheld from logs)", to)
 		return nil
 	}
 

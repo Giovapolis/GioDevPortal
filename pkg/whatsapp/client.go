@@ -19,10 +19,19 @@ type Client struct {
 	resourceTemplate string
 	paymentTemplate  string
 	srsTemplate      string
+	graphVersion     string
 	http             *http.Client
 }
 
-func New(phoneNumberID, accessToken, adminNumber, ticketTemplate, resourceTemplate, paymentTemplate, srsTemplate string) *Client {
+// defaultGraphVersion is pinned in config (WHATSAPP_GRAPH_VERSION). Meta retires
+// each Graph API version after roughly two years, so this must stay configurable
+// instead of being hardcoded in the request URL.
+const defaultGraphVersion = "v23.0"
+
+func New(phoneNumberID, accessToken, adminNumber, ticketTemplate, resourceTemplate, paymentTemplate, srsTemplate, graphVersion string) *Client {
+	if strings.TrimSpace(graphVersion) == "" {
+		graphVersion = defaultGraphVersion
+	}
 	return &Client{
 		phoneNumberID:    phoneNumberID,
 		accessToken:      accessToken,
@@ -31,6 +40,7 @@ func New(phoneNumberID, accessToken, adminNumber, ticketTemplate, resourceTempla
 		resourceTemplate: resourceTemplate,
 		paymentTemplate:  paymentTemplate,
 		srsTemplate:      srsTemplate,
+		graphVersion:     graphVersion,
 		http:             &http.Client{Timeout: 15 * time.Second},
 	}
 }
@@ -72,7 +82,7 @@ func (c *Client) send(ctx context.Context, payload messagePayload) error {
 		return err
 	}
 
-	url := fmt.Sprintf("https://graph.facebook.com/v19.0/%s/messages", c.phoneNumberID)
+	url := fmt.Sprintf("https://graph.facebook.com/%s/%s/messages", c.graphVersion, c.phoneNumberID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return err

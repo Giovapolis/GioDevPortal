@@ -54,12 +54,17 @@ func ParseTime(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// mesesES keeps the interface in Spanish; the default "02 Jan 2006" layout
+// produced "29 Oct 2026" in an otherwise Spanish UI.
+var mesesES = [12]string{"ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"}
+
 func FormatDate(s string) string {
 	t, ok := ParseTime(s)
 	if !ok {
 		return "—"
 	}
-	return t.Local().Format("02 Jan 2006")
+	l := t.Local()
+	return fmt.Sprintf("%02d %s %d", l.Day(), mesesES[int(l.Month())-1], l.Year())
 }
 
 func FormatDateTime(s string) string {
@@ -67,7 +72,8 @@ func FormatDateTime(s string) string {
 	if !ok {
 		return "—"
 	}
-	return t.Local().Format("02 Jan 2006 15:04")
+	l := t.Local()
+	return fmt.Sprintf("%02d %s %d %s", l.Day(), mesesES[int(l.Month())-1], l.Year(), l.Format("15:04"))
 }
 
 func IsValidTaskStatus(s string) bool {
@@ -87,7 +93,29 @@ func Money(amount float64, currency string) string {
 	if symbol == "" {
 		symbol = currency + " "
 	}
-	return symbol + strconv.FormatFloat(amount, 'f', 2, 64)
+	return symbol + groupThousands(amount)
+}
+
+// groupThousands renders 15000.5 as "15,000.50", which is how amounts are written
+// in Mexico. strconv alone produced "MX$15000.50".
+func groupThousands(v float64) string {
+	neg := v < 0
+	if neg {
+		v = -v
+	}
+	whole, decimals, _ := strings.Cut(strconv.FormatFloat(v, 'f', 2, 64), ".")
+	var b strings.Builder
+	for i, r := range whole {
+		if i > 0 && (len(whole)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(r)
+	}
+	out := b.String() + "." + decimals
+	if neg {
+		out = "-" + out
+	}
+	return out
 }
 
 func StatusBadgeClass(status string) string {

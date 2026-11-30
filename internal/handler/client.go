@@ -185,5 +185,5 @@ func (a *App) ClientCreateTicket(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) ClientResources(w http.ResponseWriter, r *http.Request) {
-	a.resourcesPage(w, r, "client/resources.html")
+	a.resourcesPage(w, r)
 }

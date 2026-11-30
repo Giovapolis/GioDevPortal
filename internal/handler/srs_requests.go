@@ -13,6 +13,15 @@ import (
 	repo "giodevportal/internal/repository/sqlc"
 )
 
+// errRequestAlreadyReviewed reports that another request approved or rejected the
+// SRS request first, so version creation must roll back instead of duplicating.
+var errRequestAlreadyReviewed = errors.New("srs request already reviewed")
+
+// sqlRequestMarkApproved flips the request only while it is still pending.
+const sqlRequestMarkApproved = `UPDATE srs_requests
+	SET status = 'approved', admin_note = ?, srs_version_id = ?, reviewed_by = ?, reviewed_at = ?
+	WHERE id = ? AND status = 'pending'`
+
 func (a *App) ClientCreateSRSRequest(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
@@ -101,29 +110,46 @@ func (a *App) AdminApproveSRSRequest(w http.ResponseWriter, r *http.Request) {
 	clientContent := strings.TrimRight(latest.ClientContent, "\n") + section
 
 	u := userFrom(r.Context())
-	version, err := a.Q.CreateSRSVersion(r.Context(), repo.CreateSRSVersionParams{
-		ProjectID:     p.ID,
-		Version:       next,
-		ClientContent: clientContent,
-		DevContent:    latest.DevContent,
-		SourceNotes:   fmt.Sprintf("Actualización solicitada por el cliente (solicitud #%d)", req.ID),
-		CreatedBy:     u.ID,
-		CreatedAt:     domain.Now(),
+	adminNote := strings.TrimSpace(r.FormValue("admin_note"))
+	var version repo.SrsVersion
+	err = a.withTx(r.Context(), func(tx *sql.Tx, q *repo.Queries) error {
+		created, err := q.CreateSRSVersion(r.Context(), repo.CreateSRSVersionParams{
+			ProjectID:     p.ID,
+			Version:       next,
+			ClientContent: clientContent,
+			DevContent:    latest.DevContent,
+			SourceNotes:   fmt.Sprintf("Actualización solicitada por el cliente (solicitud #%d)", req.ID),
+			CreatedBy:     u.ID,
+			CreatedAt:     domain.Now(),
+		})
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(r.Context(), sqlRequestMarkApproved, adminNote, created.ID, u.ID, domain.Now(), req.ID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return errRequestAlreadyReviewed
+		}
+		version = created
+		return nil
 	})
+	if errors.Is(err, errRequestAlreadyReviewed) {
+		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "Esta solicitud ya fue revisada")
+		return
+	}
 	if err != nil {
 		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "No se pudo crear la nueva versión del SRS")
 		return
 	}
 
-	_ = a.Q.SetSRSRequestApproved(r.Context(), repo.SetSRSRequestApprovedParams{
-		AdminNote:    strings.TrimSpace(r.FormValue("admin_note")),
-		SrsVersionID: sql.NullInt64{Int64: version.ID, Valid: true},
-		ReviewedBy:   sql.NullInt64{Int64: u.ID, Valid: true},
-		ReviewedAt:   sql.NullString{String: domain.Now(), Valid: true},
-		ID:           req.ID,
-	})
-	a.logEvent(r.Context(), p.ID, "srs_request_approved", fmt.Sprintf("Solicitud de actualización aprobada · SRS v%d", next), u.ID)
-	redirectMsg(w, r, a.workspacePath(p.ID, "srs"), fmt.Sprintf("Solicitud aprobada. SRS actualizado a la versión %d", next))
+	a.logEvent(r.Context(), p.ID, "srs_request_approved", fmt.Sprintf("Solicitud de actualización aprobada · SRS v%d", version.Version), u.ID)
+	redirectMsg(w, r, a.workspacePath(p.ID, "srs"), fmt.Sprintf("Solicitud aprobada. SRS actualizado a la versión %d", version.Version))
 }
 
 func (a *App) AdminRejectSRSRequest(w http.ResponseWriter, r *http.Request) {

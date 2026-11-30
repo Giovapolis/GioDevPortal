@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -40,9 +39,10 @@ func (a *App) ServeFile(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rc.Close()
 
-	if res.ContentType != "" {
-		w.Header().Set("Content-Type", res.ContentType)
-	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", res.FileName))
+	// Persisted types are already neutralised on upload; re-apply the guard for
+	// rows created before sniffing existed.
+	w.Header().Set("Content-Type", neutralContentType(res.ContentType))
+	w.Header().Set("Content-Disposition", attachmentDisposition(res.FileName))
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.Copy(w, rc)
 }

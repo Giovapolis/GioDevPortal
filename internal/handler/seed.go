@@ -26,13 +26,19 @@ func (a *App) Seed(ctx context.Context) error {
 		return err
 	}
 	now := domain.Now()
+	// A seeded admin starts with a temporary password: force a change on first
+	// login when running in production.
+	mustChange := int64(0)
+	if a.Cfg.IsProduction() {
+		mustChange = 1
+	}
 	admin, err := a.Q.CreateUser(ctx, repo.CreateUserParams{
 		Name:               a.Cfg.SeedAdminName,
 		Email:              a.Cfg.SeedAdminEmail,
 		PasswordHash:       hash,
 		Role:               domain.RoleAdmin,
 		IsActive:           1,
-		MustChangePassword: 0,
+		MustChangePassword: mustChange,
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	})
@@ -208,6 +214,6 @@ func (a *App) Seed(ctx context.Context) error {
 		a.logEvent(ctx, project.ID, e.typ, e.msg, admin.ID)
 	}
 
-	log.Printf("[seed] demo client: cliente@demo.local / Cliente123!")
+	log.Printf("[seed] demo data created for project %q (client: %s)", project.Name, client.Email)
 	return nil
 }

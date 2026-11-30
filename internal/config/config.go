@@ -10,6 +10,18 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// Secrets shipped in the repository or in .env.example. They are fine for local
+// development, but must never be accepted in production.
+const (
+	defaultJWTSecret = "dev-only-secret-change-me-please-32chars"
+	exampleJWTSecret = "change-me-please-use-at-least-32-characters"
+	defaultAdminPass = "Admin123!"
+
+	minJWTSecretLen = 16
+	minProdSecret   = 32
+	minProdAdminPwd = 12
+)
+
 type Config struct {
 	Env        string
 	ServerAddr string
@@ -30,12 +42,12 @@ type Config struct {
 	WhatsAppPaymentTemplate  string
 	WhatsAppSRSTemplate      string
 	AdminWhatsAppNumber      string
+	WhatsAppGraphVersion     string
 
 	R2AccountID string
 	R2AccessKey string
 	R2SecretKey string
 	R2Bucket    string
-	R2PublicURL string
 
 	ResendAPIKey string
 	EmailFrom    string
@@ -45,6 +57,11 @@ type Config struct {
 	SeedAdminPassword string
 	SeedAdminName     string
 	SeedDemo          bool
+
+	// TrustProxy enables reading the client IP from X-Forwarded-For / X-Real-IP.
+	// It must stay false unless the app runs behind a proxy that overwrites those
+	// headers; otherwise any client can spoof its IP and bypass rate limiting.
+	TrustProxy bool
 }
 
 func Load() (*Config, error) {
@@ -55,7 +72,7 @@ func Load() (*Config, error) {
 		ServerAddr:               env("SERVER_ADDR", ":8080"),
 		DBPath:                   env("DB_PATH", "./data/app.db"),
 		DataDir:                  env("DATA_DIR", "./data"),
-		JWTSecret:                env("JWT_SECRET", "dev-only-secret-change-me-please-32chars"),
+		JWTSecret:                env("JWT_SECRET", defaultJWTSecret),
 		AccessTTL:                envDuration("JWT_ACCESS_TTL", 15*time.Minute),
 		RefreshTTL:               envDuration("JWT_REFRESH_TTL", 7*24*time.Hour),
 		GeminiAPIKey:             env("GEMINI_API_KEY", ""),
@@ -67,26 +84,32 @@ func Load() (*Config, error) {
 		WhatsAppPaymentTemplate:  env("WHATSAPP_TEMPLATE_PAYMENT_ALERT", "payment_alert"),
 		WhatsAppSRSTemplate:      env("WHATSAPP_TEMPLATE_SRS_ALERT", "srs_request_alert"),
 		AdminWhatsAppNumber:      env("ADMIN_WHATSAPP_NUMBER", ""),
+		WhatsAppGraphVersion:     env("WHATSAPP_GRAPH_VERSION", "v23.0"),
 		R2AccountID:              env("R2_ACCOUNT_ID", ""),
 		R2AccessKey:              env("R2_ACCESS_KEY_ID", ""),
 		R2SecretKey:              env("R2_SECRET_ACCESS_KEY", ""),
 		R2Bucket:                 env("R2_BUCKET", "giodevportal-files"),
-		R2PublicURL:              env("R2_PUBLIC_URL", ""),
 		ResendAPIKey:             env("RESEND_API_KEY", ""),
 		EmailFrom:                env("EMAIL_FROM", "GioDevPortal <noreply@localhost>"),
 		AppBaseURL:               env("APP_BASE_URL", "http://localhost:8080"),
 		SeedAdminEmail:           env("SEED_ADMIN_EMAIL", "admin@giodevportal.local"),
-		SeedAdminPassword:        env("SEED_ADMIN_PASSWORD", "Admin123!"),
+		SeedAdminPassword:        env("SEED_ADMIN_PASSWORD", defaultAdminPass),
 		SeedAdminName:            env("SEED_ADMIN_NAME", "Administrador"),
 		SeedDemo:                 envBool("SEED_DEMO", true),
+		TrustProxy:               envBool("TRUST_PROXY", false),
 	}
 
 	if _, ok := os.LookupEnv("SEED_DEMO"); !ok {
-		c.SeedDemo = c.Env != "production"
+		c.SeedDemo = !c.IsProduction()
+	}
+	// Demo data is never allowed in production, even when SEED_DEMO=true
+	// (which is what .env.example ships).
+	if c.IsProduction() {
+		c.SeedDemo = false
 	}
 
-	if len(c.JWTSecret) < 16 {
-		return nil, fmt.Errorf("JWT_SECRET must be at least 16 characters")
+	if err := c.validate(); err != nil {
+		return nil, err
 	}
 
 	if err := os.MkdirAll(c.DataDir, 0o755); err != nil {
@@ -96,12 +119,60 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
+// IsProduction reports whether the app runs with production hardening.
+func (c *Config) IsProduction() bool {
+	return c.Env == "production"
+}
+
+func (c *Config) validate() error {
+	if len(c.JWTSecret) < minJWTSecretLen {
+		return fmt.Errorf("JWT_SECRET must be at least %d characters", minJWTSecretLen)
+	}
+	if c.AccessTTL >= c.RefreshTTL {
+		return fmt.Errorf("JWT_ACCESS_TTL (%s) must be shorter than JWT_REFRESH_TTL (%s)", c.AccessTTL, c.RefreshTTL)
+	}
+	if !c.IsProduction() {
+		return nil
+	}
+
+	// Production must never run on a secret that ships with the repo.
+	if isWeakSecret(c.JWTSecret, defaultJWTSecret, exampleJWTSecret) || len(c.JWTSecret) < minProdSecret {
+		return fmt.Errorf("insecure JWT_SECRET for production: use a random value of at least %d characters (e.g. openssl rand -base64 48)", minProdSecret)
+	}
+	if c.SeedAdminPassword == defaultAdminPass || len(c.SeedAdminPassword) < minProdAdminPwd {
+		return fmt.Errorf("insecure SEED_ADMIN_PASSWORD for production: use at least %d characters and not the default value", minProdAdminPwd)
+	}
+	if !strings.HasPrefix(c.AppBaseURL, "https://") {
+		return fmt.Errorf("APP_BASE_URL must be an https URL in production, got %q", c.AppBaseURL)
+	}
+	return nil
+}
+
+// isWeakSecret reports whether s is empty, one of the known shipped values, or
+// has so little distinct entropy that it is trivially guessable.
+func isWeakSecret(s string, known ...string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	for _, k := range known {
+		if s == k {
+			return true
+		}
+	}
+	distinct := map[rune]struct{}{}
+	for _, r := range s {
+		distinct[r] = struct{}{}
+	}
+	return len(distinct) < 8
+}
+
 func (c *Config) R2Enabled() bool {
-	return c.R2AccountID != "" && c.R2AccessKey != "" && c.R2SecretKey != ""
+	return c.R2AccountID != "" && c.R2AccessKey != "" && c.R2SecretKey != "" && c.R2Bucket != ""
 }
 
 func (c *Config) WhatsAppEnabled() bool {
-	return c.WhatsAppPhoneID != "" && c.WhatsAppToken != ""
+	return c.WhatsAppPhoneID != "" && c.WhatsAppToken != "" && c.AdminWhatsAppNumber != ""
 }
 
 func (c *Config) GeminiEnabled() bool {

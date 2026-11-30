@@ -1,4 +1,4 @@
-.PHONY: run build sqlc tailwind test tidy docker-build docker-up docker-down
+.PHONY: run build sqlc tailwind tailwind-watch test test-race tidy docker-build docker-up docker-down fmt
 
 run:
 	go run ./cmd/server
@@ -34,4 +34,4 @@ docker-down:
 	docker compose -f docker/docker-compose.yml down
 
 fmt:
-	gofmt -w ./cmd ./internal ./pkg
+	go fmt ./...

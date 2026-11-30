@@ -51,6 +51,10 @@ Todas se documentan en `.env.example`. Resumen:
 | `WHATSAPP_*`, `ADMIN_WHATSAPP_NUMBER` | notificaciones (tickets, recursos, pagos, solicitudes SRS); sin config usa log |
 | `R2_*` | Cloudflare R2; sin config usa disco local |
 | `RESEND_API_KEY`, `EMAIL_FROM`, `APP_BASE_URL` | correos; sin key escribe el enlace en log |
+| `TRUST_PROXY` | `true` sólo detrás de un proxy propio que reescriba `X-Forwarded-For`; por defecto `false` |
+| `WHATSAPP_GRAPH_VERSION` | versión de Graph API (por defecto `v23.0`); Meta retira cada versión ~cada 2 años |
+
+En `ENV=production` el arranque **falla** si `JWT_SECRET` es el valor de ejemplo, tiene menos de 32 caracteres o baja entropía, si `SEED_ADMIN_PASSWORD` es la de por defecto, o si `APP_BASE_URL` no es https.
 
 ## Comandos
 
@@ -168,22 +172,28 @@ Correos de bienvenida y reset vía API HTTP. Sin key, el enlace/credenciales se 
 make test
 ```
 
-Los tests levantan SQLite en memoria (`:memory:`), aplican migraciones, siembran datos y ejercitan el router con `httptest` y cookies reales:
+Los tests levantan SQLite en memoria (`:memory:`), aplican las migraciones, siembran datos y ejercitan el router con `httptest`, cookies reales y CSRF real:
 
-- login por rol y aislamiento admin/cliente,
-- movimiento y reordenamiento de tareas en Kanban,
-- CSRF obligatorio,
-- ticket de cliente persistido,
-- generación de propuesta SRS sin publicar versión,
-- doble autorización admin + cliente para publicar la versión,
-- solicitud de actualización del SRS + aprobación creando nueva versión,
-- asignación de versión SRS al Kanban + validación de backlog,
-- rate limiting de login,
-- pago reportado por cliente + toggle pagado/pendiente,
-- moneda forzada a MXN,
-- admin no puede subir recursos; sí puede eliminarlos.
+**43 tests** en cinco archivos:
 
-**14 tests de integración** y **33 pruebas E2E** con Chrome headless (login, tema morado, orden SRS→Kanban, propuesta SRS con doble autorización, Kanban con versión asignada, finanzas MXN, pagos, recursos y control de acceso).
+| Archivo | Tests | Cobertura |
+|---|---|---|
+| `internal/handler/integration_test.go` | 24 | login por rol, aislamiento admin/cliente, CSRF, Kanban y reordenamiento, propuestas SRS con doble autorización, solicitudes de actualización, pagos, MXN, recursos, comprobantes neutralizados, idempotencia de pagos y propuestas, IDOR del SRS, rate limit no evadible |
+| `internal/handler/roles_e2e_test.go` | 2 | recorrido completo del rol **administrador** y del rol **cliente** (ver abajo) |
+| `internal/handler/auth_hardening_test.go` | 4 | rotación de refresh tokens, reúso rechazado, cierre de sesiones al cambiar contraseña, reset de un solo uso, `/healthz` público |
+| `internal/db/migrate_test.go` | 5 | versiones de migración, CHECKs de estados, moneda MXN, índices y plan de consulta |
+| `internal/config/config_test.go` | 8 | fail-fast de secretos y validación de configuración en producción |
+
+Los dos recorridos de rol son la prueba de humo del proyecto:
+
+```bash
+go test ./internal/handler -run 'TestAdminRoleJourney|TestClientRoleJourney' -v
+```
+
+- **Admin**: anónimo → login, panel global, alta de cliente con contraseña temporal de un solo uso, alta y ficha técnica de proyecto, generación de propuesta SRS (IA mock) sin publicar versión, Kanban con control de teclado y error HTMX que devuelve el *partial*, finanzas en MXN, entregables y descarga segura del comprobante.
+- **Cliente**: login, proyecto propio, bloqueo en `/admin` y en proyectos ajenos, documentación sin la vista técnica, solicitud de SRS, ticket por HTMX, carga de recurso con tipo neutralizado, reporte de pago con PDF, rechazo de comprobante HTML y bloqueo del portal con contraseña temporal.
+
+> No hay pruebas E2E de navegador en el repositorio: los recorridos de rol se ejecutan por HTTP contra un servidor real de `httptest`, no con Chrome headless.
 
 ## Despliegue
 
@@ -205,15 +215,22 @@ Las imágenes de la interfaz están en `web/static/img/` y se pueden reemplazar 
 - `logo.svg` y `favicon.svg`
 - `empty-projects.svg`, `empty-docs.svg`, `empty-deliverables.svg`, `empty-files.svg`
 
-La paleta primaria es morada (`primary-600 = #6d28d9`). Ver `web/static/img/README.md`.
+La paleta primaria es morada (`primary-600 = #6d28d9`) y la interfaz es **solo de tema oscuro**: las tarjetas usan `.glass-panel`/`.circuit-card`, los controles `.field-input` y los botones `.neon-button`/`.ghost-button`. No hay variante clara. Ver `web/static/img/README.md`.
 
 ## Seguridad
 
 - Cookies HttpOnly + SameSite=Lax; `Secure` en producción.
 - CSRF double-submit en todas las mutaciones.
-- Rate limiting por IP en login, IA y tickets.
+- **Fail-fast en producción**: el arranque se niega con secretos de ejemplo, débiles o con `APP_BASE_URL` sin https.
+- **Refresh tokens de un solo uso**: rotan en cada refresco y el token gastado se rechaza; los caducados se purgan. Cambiar la contraseña cierra las sesiones abiertas, incluidos los access tokens ya emitidos.
+- **Contraseña temporal obligatoria**: `must_change_password` se aplica en el middleware, no sólo al iniciar sesión. La contraseña temporal se muestra **una sola vez** en la interfaz y nunca viaja en una URL.
+- **Comprobantes de pago**: el tipo se detecta por bytes (nunca por la cabecera del cliente), sólo se aceptan PDF/PNG/JPEG/WebP/GIF, y lo que no esté en la lista se sirve como descarga opaca. Los recursos se almacenan con el tipo neutralizado.
+- Rate limiting por IP en login, IA, tickets y cambio de contraseña, y por correo en la recuperación. `X-Forwarded-For` sólo se respeta con `TRUST_PROXY=true`.
+- Los logs de acceso registran sólo la ruta, sin query string: nunca aparecen tokens de reset ni contraseñas.
 - Contraseñas bcrypt; tokens de reset/refresh hasheados y revocables.
-- Ownership de proyecto verificado en cada operación.
+- Ownership de proyecto verificado en cada operación, incluida la versión del SRS que llega por formulario.
+- Operaciones de dinero y SRS en transacción, con transiciones condicionales (idempotentes ante reintentos).
 - Secretos solo por entorno; `.env` está en `.gitignore`.
+- `/healthz` público para el `HEALTHCHECK` del contenedor.
 
 Consulta **[`specifics.md`](./specifics.md)** para el detalle completo.

@@ -1,7 +1,7 @@
 package handler
 
 import (
-	"database/sql"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -69,6 +69,8 @@ func (a *App) Login(w http.ResponseWriter, r *http.Request) {
 
 	a.setAccessCookie(w, access)
 	a.setRefreshCookie(w, raw)
+	// Keep the token table bounded instead of growing one row per login forever.
+	_, _ = a.DB.ExecContext(r.Context(), sqlRefreshPrune, u.ID, time.Now().Add(-30*24*time.Hour).UTC().Format(time.RFC3339))
 
 	if u.MustChangePassword == 1 {
 		redirectMsg(w, r, "/change-password", "Por seguridad debes cambiar tu contraseña temporal")
@@ -97,24 +99,36 @@ func (a *App) ForgotPasswordPage(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) ForgotPassword(w http.ResponseWriter, r *http.Request) {
 	email := strings.ToLower(strings.TrimSpace(r.FormValue("email")))
-	if email != "" {
-		if u, err := a.Q.GetUserByEmail(r.Context(), email); err == nil && u.IsActive == 1 {
-			raw, err := auth.GenerateToken()
-			if err == nil {
-				_, err = a.Q.CreatePasswordReset(r.Context(), repo.CreatePasswordResetParams{
-					UserID:    u.ID,
-					TokenHash: auth.HashToken(raw),
-					ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
-					CreatedAt: domain.Now(),
-				})
-				if err == nil {
-					link := a.Cfg.AppBaseURL + "/reset-password?token=" + raw
-					_ = a.Email.SendPasswordReset(r.Context(), u.Email, u.Name, link)
+	const generic = "Si el correo existe, enviamos las instrucciones para restablecer la contraseña"
+
+	// The response is identical whether the address exists, is inactive or was
+	// throttled, so it cannot be used to enumerate accounts.
+	if email == "" || !a.forgotLimiter.allow(email) {
+		redirectMsg(w, r, "/login", generic)
+		return
+	}
+
+	if u, err := a.Q.GetUserByEmail(r.Context(), email); err == nil && u.IsActive == 1 {
+		// A fresh request invalidates the previous links: only the newest one works.
+		if _, err := a.DB.ExecContext(r.Context(), `UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0`, u.ID); err != nil {
+			log.Printf("[auth] invalidate resets user=%d: %v", u.ID, err)
+		}
+		raw, err := auth.GenerateToken()
+		if err == nil {
+			if _, err := a.Q.CreatePasswordReset(r.Context(), repo.CreatePasswordResetParams{
+				UserID:    u.ID,
+				TokenHash: auth.HashToken(raw),
+				ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				CreatedAt: domain.Now(),
+			}); err == nil {
+				link := a.Cfg.AppBaseURL + "/reset-password?token=" + raw
+				if err := a.Email.SendPasswordReset(r.Context(), u.Email, u.Name, link); err != nil {
+					log.Printf("[auth] reset email user=%d: %v", u.ID, err)
 				}
 			}
 		}
 	}
-	redirectMsg(w, r, "/login", "Si el correo existe, enviamos las instrucciones para restablecer la contraseña")
+	redirectMsg(w, r, "/login", generic)
 }
 
 func (a *App) ResetPasswordPage(w http.ResponseWriter, r *http.Request) {
@@ -205,8 +219,4 @@ func (a *App) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	redirectMsg(w, r, "/client", "Contraseña actualizada")
-}
-
-func nullID(id int64) sql.NullInt64 {
-	return sql.NullInt64{Int64: id, Valid: id > 0}
 }

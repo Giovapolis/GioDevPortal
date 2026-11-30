@@ -42,7 +42,7 @@ func main() {
 	q := repo.New(sqlDB)
 	authSvc := auth.New(cfg.JWTSecret, cfg.AccessTTL, cfg.RefreshTTL)
 	emailSvc := email.New(cfg.ResendAPIKey, cfg.EmailFrom)
-	wa := whatsapp.New(cfg.WhatsAppPhoneID, cfg.WhatsAppToken, cfg.AdminWhatsAppNumber, cfg.WhatsAppTicketTemplate, cfg.WhatsAppResourceTemplate, cfg.WhatsAppPaymentTemplate, cfg.WhatsAppSRSTemplate)
+	wa := whatsapp.New(cfg.WhatsAppPhoneID, cfg.WhatsAppToken, cfg.AdminWhatsAppNumber, cfg.WhatsAppTicketTemplate, cfg.WhatsAppResourceTemplate, cfg.WhatsAppPaymentTemplate, cfg.WhatsAppSRSTemplate, cfg.WhatsAppGraphVersion)
 
 	gem, err := gemini.New(context.Background(), cfg.GeminiAPIKey, cfg.GeminiModel)
 	if err != nil {

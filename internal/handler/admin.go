@@ -2,6 +2,7 @@ package handler
 
 import (
 	"database/sql"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,15 +30,26 @@ func (a *App) AdminDashboard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) AdminClients(w http.ResponseWriter, r *http.Request) {
+	a.renderClients(w, r, http.StatusOK, nil)
+}
+
+// renderClients renders the clients page in place. One-time credentials are
+// returned here instead of through a redirect, so a temporary password never
+// reaches a query string (access log, browser history, Referer).
+func (a *App) renderClients(w http.ResponseWriter, r *http.Request, status int, extra map[string]any) {
 	ctx := r.Context()
 	clients, _ := a.Q.ListClients(ctx)
 	projects, _ := a.Q.ListProjects(ctx)
 
-	a.page(w, r, http.StatusOK, "admin/clients.html", map[string]any{
+	data := map[string]any{
 		"Title":    "Clientes",
 		"Clients":  clients,
 		"Projects": projects,
-	})
+	}
+	for k, v := range extra {
+		data[k] = v
+	}
+	a.page(w, r, status, "admin/clients.html", data)
 }
 
 func (a *App) AdminCreateClient(w http.ResponseWriter, r *http.Request) {
@@ -78,8 +90,14 @@ func (a *App) AdminCreateClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = a.Email.SendWelcome(r.Context(), email, name, tempPass, a.Cfg.AppBaseURL)
-	redirectMsg(w, r, "/admin/clients", "Cliente creado. Contraseña temporal: "+tempPass)
+	if err := a.Email.SendWelcome(r.Context(), email, name, tempPass, a.Cfg.AppBaseURL); err != nil {
+		log.Printf("[clients] welcome email to %s: %v", email, err)
+	}
+	a.renderClients(w, r, http.StatusOK, map[string]any{
+		"Msg":          "Cliente creado correctamente. Comparte la contraseña temporal: solo se muestra ahora.",
+		"TempPassword": tempPass,
+		"TempEmail":    email,
+	})
 }
 
 func (a *App) AdminResetClientPassword(w http.ResponseWriter, r *http.Request) {
@@ -114,9 +132,15 @@ func (a *App) AdminResetClientPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = a.Q.RevokeAllUserRefreshTokens(r.Context(), u.ID)
-	_ = a.Email.SendWelcome(r.Context(), u.Email, u.Name, tempPass, a.Cfg.AppBaseURL)
+	if err := a.Email.SendWelcome(r.Context(), u.Email, u.Name, tempPass, a.Cfg.AppBaseURL); err != nil {
+		log.Printf("[clients] welcome email to %s: %v", u.Email, err)
+	}
 
-	redirectMsg(w, r, "/admin/clients", "Contraseña restablecida para "+u.Email+". Temporal: "+tempPass)
+	a.renderClients(w, r, http.StatusOK, map[string]any{
+		"Msg":          "Contraseña restablecida. Compártela ahora: solo se muestra una vez.",
+		"TempPassword": tempPass,
+		"TempEmail":    u.Email,
+	})
 }
 
 func (a *App) AdminCreateProject(w http.ResponseWriter, r *http.Request) {

@@ -1,27 +1,40 @@
 {{define "kanban_board"}}
 <div id="kanban-board" data-project-id="{{.Project.ID}}" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+  {{if .BoardError}}
+  <div class="md:col-span-2 xl:col-span-4 rounded-lg border border-red-400/40 bg-red-500/10 px-4 py-2 text-sm text-red-200" role="alert">{{.BoardError}}</div>
+  {{end}}
   {{range .TaskStatuses}}
     {{$status := .}}
     {{$tasks := index $.TasksByStatus $status}}
-    <div class="rounded-xl bg-slate-200/70 p-3">
+    <div class="rounded-xl border border-purple-500/20 bg-purple-500/[0.06] p-3">
       <div class="flex items-center justify-between px-1 pb-2">
-        <h3 class="text-sm font-semibold text-slate-700">{{taskStatus $status}}</h3>
-        <span class="rounded-full bg-white px-2 py-0.5 text-xs text-slate-500">{{len $tasks}}</span>
+        <h3 class="font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-purple-200/80">{{taskStatus $status}}</h3>
+        <span class="rounded-full border border-purple-500/25 bg-black/30 px-2 py-0.5 font-mono text-[10px] text-purple-200">{{len $tasks}}</span>
       </div>
       <div data-kanban-column data-status="{{$status}}" class="min-h-[140px] space-y-2">
         {{range $tasks}}
-        <div data-task-id="{{.ID}}" class="cursor-grab rounded-lg border border-slate-200 bg-white p-3 shadow-sm">
+        <div data-task-id="{{.ID}}" class="cursor-grab rounded-lg border border-purple-500/20 bg-black/40 p-3 shadow-[0_10px_30px_-20px_rgba(168,85,247,0.7)]">
           <div class="flex items-start justify-between gap-2">
-            <p class="text-sm font-medium text-slate-800">{{.Title}}</p>
-            <form hx-post="/admin/projects/{{$.Project.ID}}/kanban/tasks/{{.ID}}/delete" hx-target="#kanban-board" hx-swap="outerHTML" onsubmit="return confirm('¿Eliminar esta tarea?')">
+            <p class="text-sm font-medium text-slate-100">{{.Title}}</p>
+            <form hx-post="/admin/projects/{{$.Project.ID}}/kanban/tasks/{{.ID}}/delete" hx-target="#kanban-board" hx-swap="outerHTML" method="post" action="/admin/projects/{{$.Project.ID}}/kanban/tasks/{{.ID}}/delete" data-confirm="¿Eliminar esta tarea?">
               <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
-              <button type="submit" class="text-xs text-slate-400 hover:text-red-600" title="Eliminar">&#10005;</button>
+              <button type="submit" aria-label="Eliminar tarea {{.Title}}" class="text-xs text-slate-500 transition-colors hover:text-red-400">&#10005;</button>
             </form>
           </div>
-          {{if .Description}}<p class="mt-1 text-xs text-slate-500 line-clamp-3">{{.Description}}</p>{{end}}
+          {{if .Description}}<p class="mt-1 text-xs text-slate-400 line-clamp-3">{{.Description}}</p>{{end}}
+          {{/* Keyboard/screen-reader alternative to drag & drop (WCAG 2.1.1). */}}
+          <form method="post" action="/admin/projects/{{$.Project.ID}}/kanban/tasks/{{.ID}}/move" class="mt-2 flex items-center gap-1">
+            <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+            <input type="hidden" name="order" value="0">
+            <label class="sr-only" for="move-{{.ID}}">Mover «{{.Title}}» a otra columna</label>
+            <select id="move-{{.ID}}" name="status" class="w-full rounded-md border border-purple-500/25 bg-black/40 px-2 py-1 text-xs text-slate-200 focus:border-fuchsia-400/70 focus:outline-none focus:ring-1 focus:ring-fuchsia-500/30">
+              {{range $.TaskStatuses}}<option value="{{.}}"{{if eq . $status}} selected{{end}}>{{taskStatus .}}</option>{{end}}
+            </select>
+            <button type="submit" class="rounded-md border border-purple-500/25 px-2 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-purple-400/50 hover:bg-purple-500/10 hover:text-white">Mover</button>
+          </form>
         </div>
         {{end}}
-        {{if not $tasks}}<div class="rounded-lg border border-dashed border-slate-300 p-4 text-center text-xs text-slate-400">Sin tareas</div>{{end}}
+        {{if not $tasks}}<div class="rounded-lg border border-dashed border-purple-500/20 p-4 text-center text-xs text-slate-500">Sin tareas</div>{{end}}
       </div>
     </div>
   {{end}}

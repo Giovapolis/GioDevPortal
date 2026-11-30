@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"mime"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -14,6 +14,16 @@ import (
 
 	"giodevportal/internal/domain"
 	repo "giodevportal/internal/repository/sqlc"
+)
+
+// errProposalAlreadyProcessed reports that a proposed task was already approved
+// or rejected, so a replayed request is a no-op instead of a duplicate.
+var errProposalAlreadyProcessed = errors.New("proposed task already processed")
+
+// Conditional flips keep proposals idempotent under replay or double submit.
+const (
+	sqlProposedTaskApprove = `UPDATE proposed_tasks SET status = 'approved' WHERE id = ? AND status = 'pending'`
+	sqlProposedTaskReject  = `UPDATE proposed_tasks SET status = 'rejected' WHERE id = ? AND status = 'pending'`
 )
 
 // ---------- Technical sheet ----------
@@ -163,7 +173,8 @@ func (a *App) SRSGenerate(w http.ResponseWriter, r *http.Request) {
 
 	out, err := a.Gemini.UpdateSRS(r.Context(), currentClient, currentDev, notes)
 	if err != nil {
-		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "La IA no pudo actualizar el SRS: "+err.Error())
+		log.Printf("[ai] update srs project=%d: %v", p.ID, err)
+		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "La IA no pudo actualizar el SRS. Inténtalo de nuevo.")
 		return
 	}
 
@@ -206,6 +217,14 @@ func (a *App) SRSSave(w http.ResponseWriter, r *http.Request) {
 		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "Versión de SRS inválida")
 		return
 	}
+	// The form carries the version id, so it must be re-checked against the
+	// project in the URL; otherwise a request can overwrite another project's SRS
+	// and log the event against the wrong project.
+	version, err := a.Q.GetSRSVersion(r.Context(), versionID)
+	if err != nil || version.ProjectID != p.ID {
+		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "La versión de SRS no pertenece a este proyecto")
+		return
+	}
 	if err := a.Q.UpdateSRSContent(r.Context(), repo.UpdateSRSContentParams{
 		ClientContent: r.FormValue("client_content"),
 		DevContent:    r.FormValue("dev_content"),
@@ -237,7 +256,8 @@ func (a *App) GenerateProposedTasks(w http.ResponseWriter, r *http.Request) {
 
 	tasks, err := a.Gemini.ProposeTasks(r.Context(), srs.DevContent+"\n\n"+srs.ClientContent)
 	if err != nil {
-		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "La IA no pudo proponer tareas: "+err.Error())
+		log.Printf("[ai] propose tasks project=%d: %v", p.ID, err)
+		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "La IA no pudo proponer tareas. Inténtalo de nuevo.")
 		return
 	}
 
@@ -279,26 +299,55 @@ func (a *App) ApproveProposedTask(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	order, _ := a.Q.MaxOrderInColumn(r.Context(), repo.MaxOrderInColumnParams{ProjectID: p.ID, Status: domain.TaskBacklog})
-	var nextOrder int64
-	if v, ok := order.(int64); ok {
-		nextOrder = v + 1
+	if pt.Status != "pending" {
+		redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Esta propuesta ya fue procesada")
+		return
 	}
+
 	now := domain.Now()
-	_, err = a.Q.CreateTask(r.Context(), repo.CreateTaskParams{
-		ProjectID:   p.ID,
-		Title:       pt.AiTitle,
-		Description: pt.AiDescription,
-		Status:      domain.TaskBacklog,
-		ColumnOrder: nextOrder,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+	err = a.withTx(r.Context(), func(tx *sql.Tx, q *repo.Queries) error {
+		maxOrder, err := q.MaxOrderInColumn(r.Context(), repo.MaxOrderInColumnParams{ProjectID: p.ID, Status: domain.TaskBacklog})
+		if err != nil {
+			return err
+		}
+		var nextOrder int64
+		if v, ok := maxOrder.(int64); ok {
+			nextOrder = v + 1
+		}
+		if _, err := q.CreateTask(r.Context(), repo.CreateTaskParams{
+			ProjectID:   p.ID,
+			Title:       pt.AiTitle,
+			Description: pt.AiDescription,
+			Status:      domain.TaskBacklog,
+			ColumnOrder: nextOrder,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}); err != nil {
+			return err
+		}
+		// Conditional flip: replaying the request must not duplicate the task.
+		res, err := tx.ExecContext(r.Context(), sqlProposedTaskApprove, pt.ID)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return errProposalAlreadyProcessed
+		}
+		return nil
 	})
-	if err != nil {
+	switch {
+	case errors.Is(err, errProposalAlreadyProcessed):
+		redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Esta propuesta ya fue procesada")
+		return
+	case err != nil:
 		redirectErr(w, r, a.workspacePath(p.ID, "srs"), "No se pudo crear la tarea")
 		return
 	}
-	_ = a.Q.SetProposedTaskStatus(r.Context(), repo.SetProposedTaskStatusParams{Status: "approved", ID: pt.ID})
+
 	u := userFrom(r.Context())
 	a.logEvent(r.Context(), p.ID, "task_added", "Tarea enviada al backlog: "+pt.AiTitle, u.ID)
 	redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Tarea añadida al backlog")
@@ -324,7 +373,19 @@ func (a *App) RejectProposedTask(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_ = a.Q.SetProposedTaskStatus(r.Context(), repo.SetProposedTaskStatusParams{Status: "rejected", ID: pt.ID})
+	if pt.Status != "pending" {
+		redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Esta propuesta ya fue procesada")
+		return
+	}
+	res, err := a.DB.ExecContext(r.Context(), sqlProposedTaskReject, pt.ID)
+	if err != nil {
+		redirectErr(w, r, a.proposalReturnPath(r, p.ID), "No se pudo descartar la propuesta")
+		return
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Esta propuesta ya fue procesada")
+		return
+	}
 	redirectMsg(w, r, a.proposalReturnPath(r, p.ID), "Propuesta descartada")
 }
 
@@ -374,7 +435,7 @@ func (a *App) TaskCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	title := strings.TrimSpace(r.FormValue("title"))
 	if title == "" {
-		redirectErr(w, r, a.workspacePath(p.ID, "kanban"), "El título de la tarea es obligatorio")
+		a.renderKanbanWithError(w, r, p, "El título de la tarea es obligatorio")
 		return
 	}
 	status := r.FormValue("status")
@@ -397,7 +458,7 @@ func (a *App) TaskCreate(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:   now,
 	})
 	if err != nil {
-		redirectErr(w, r, a.workspacePath(p.ID, "kanban"), "No se pudo crear la tarea")
+		a.renderKanbanWithError(w, r, p, "No se pudo crear la tarea")
 		return
 	}
 	u := userFrom(r.Context())
@@ -438,11 +499,11 @@ func (a *App) TaskMove(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:   domain.Now(),
 		ID:          task.ID,
 	}); err != nil {
-		http.Error(w, "No se pudo mover la tarea", http.StatusInternalServerError)
+		a.renderKanbanWithError(w, r, p, "No se pudo mover la tarea")
 		return
 	}
 	if err := a.renumberColumn(r.Context(), p.ID, status, task.ID, int(order)); err != nil {
-		http.Error(w, "No se pudo reordenar la columna", http.StatusInternalServerError)
+		a.renderKanbanWithError(w, r, p, "No se pudo reordenar la columna")
 		return
 	}
 	if oldStatus != status {
@@ -473,7 +534,10 @@ func (a *App) TaskDelete(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	_ = a.Q.DeleteTask(r.Context(), taskID)
+	if err := a.Q.DeleteTask(r.Context(), taskID); err != nil {
+		a.renderKanbanWithError(w, r, p, "No se pudo eliminar la tarea")
+		return
+	}
 	u := userFrom(r.Context())
 	a.logEvent(r.Context(), p.ID, "task_deleted", "Tarea eliminada: "+task.Title, u.ID)
 	a.renderKanban(w, r, p)
@@ -557,7 +621,8 @@ func (a *App) KanbanValidateBacklog(w http.ResponseWriter, r *http.Request) {
 
 	out, err := a.Gemini.ValidateBacklog(r.Context(), v.DevContent+"\n\n"+v.ClientContent, existing)
 	if err != nil {
-		redirectErr(w, r, a.workspacePath(p.ID, "kanban"), "La IA no pudo validar el backlog: "+err.Error())
+		log.Printf("[ai] validate backlog project=%d: %v", p.ID, err)
+		redirectErr(w, r, a.workspacePath(p.ID, "kanban"), "La IA no pudo validar el backlog. Inténtalo de nuevo.")
 		return
 	}
 
@@ -594,6 +659,18 @@ func (a *App) renderKanban(w http.ResponseWriter, r *http.Request, p *repo.Proje
 	a.partial(w, r, "kanban_board", map[string]any{
 		"Project":       p,
 		"TasksByStatus": groupTasks(tasks),
+	})
+}
+
+// renderKanbanWithError re-renders the board with an inline message. HTMX swaps
+// this partial into #kanban-board, so an error must never be a redirect: the
+// followed 303 would inject the whole page inside the board and destroy it.
+func (a *App) renderKanbanWithError(w http.ResponseWriter, r *http.Request, p *repo.Project, msg string) {
+	tasks, _ := a.Q.ListTasksByProject(r.Context(), p.ID)
+	a.partial(w, r, "kanban_board", map[string]any{
+		"Project":       p,
+		"TasksByStatus": groupTasks(tasks),
+		"BoardError":    msg,
 	})
 }
 
@@ -758,10 +835,12 @@ func (a *App) AdminDeleteDeliverable(w http.ResponseWriter, r *http.Request) {
 // ---------- Resources (shared) ----------
 
 func (a *App) AdminResources(w http.ResponseWriter, r *http.Request) {
-	a.resourcesPage(w, r, "admin/workspace/resources.html")
+	a.resourcesPage(w, r)
 }
 
-func (a *App) resourcesPage(w http.ResponseWriter, r *http.Request, tmpl string) {
+// resourcesPage renders the shared resources screen. A single template serves both
+// roles; the partial branches on IsAdmin.
+func (a *App) resourcesPage(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r, "id")
 	if !ok {
 		http.NotFound(w, r)
@@ -773,11 +852,10 @@ func (a *App) resourcesPage(w http.ResponseWriter, r *http.Request, tmpl string)
 	}
 	resources, _ := a.Q.ListResourcesWithUploader(r.Context(), p.ID)
 	u := userFrom(r.Context())
-	a.page(w, r, http.StatusOK, tmpl, map[string]any{
+	a.page(w, r, http.StatusOK, "workspace/resources.html", map[string]any{
 		"Title":         "Recursos · " + p.Name,
 		"Project":       p,
 		"Resources":     resources,
-		"CanUpload":     true,
 		"IsAdmin":       u.Role == domain.RoleAdmin,
 		"ActiveSection": "recursos",
 	})
@@ -816,21 +894,23 @@ func (a *App) ResourceUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ext := filepath.Ext(header.Filename)
-	base := strings.TrimSuffix(filepath.Base(header.Filename), ext)
-	key := fmt.Sprintf("projects/%d/%d-%s%s", p.ID, time.Now().UnixNano(), domain.Slugify(base), ext)
-
-	contentType := header.Header.Get("Content-Type")
-	if contentType == "" || contentType == "application/octet-stream" {
-		if ct := mime.TypeByExtension(ext); ct != "" {
-			contentType = ct
-		} else {
-			contentType = "application/octet-stream"
-		}
+	contentType, body, err := sniffUpload(file)
+	if err != nil {
+		redirectErr(w, r, back, "No se pudo leer el archivo")
+		return
 	}
+	// Never persist a client-declared type: HTML/SVG would render on our origin
+	// when the file is later downloaded from R2 or served inline.
+	contentType = neutralContentType(contentType)
 
-	if err := a.Store.Put(r.Context(), key, file, header.Size, contentType); err != nil {
-		redirectErr(w, r, back, "No se pudo subir el archivo: "+err.Error())
+	ext := safeExt(header.Filename, contentType)
+	base := strings.TrimSuffix(filepath.Base(header.Filename), filepath.Ext(header.Filename))
+	key := fmt.Sprintf("projects/%d/%d-%s%s", p.ID, time.Now().UnixNano(), domain.Slugify(base), ext)
+	fileName := safeFileName(header.Filename)
+
+	if err := a.Store.Put(r.Context(), key, body, header.Size, contentType); err != nil {
+		log.Printf("[resources] put %s: %v", key, err)
+		redirectErr(w, r, back, "No se pudo subir el archivo")
 		return
 	}
 
@@ -838,7 +918,7 @@ func (a *App) ResourceUpload(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.Q.CreateResource(r.Context(), repo.CreateResourceParams{
 		ProjectID:   p.ID,
 		UploadedBy:  u.ID,
-		FileName:    header.Filename,
+		FileName:    fileName,
 		R2Key:       key,
 		ContentType: contentType,
 		SizeBytes:   header.Size,
@@ -849,13 +929,13 @@ func (a *App) ResourceUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.logEvent(r.Context(), p.ID, "resource_uploaded", "Archivo subido: "+header.Filename, u.ID)
+	a.logEvent(r.Context(), p.ID, "resource_uploaded", "Archivo subido: "+fileName, u.ID)
 	if u.Role == domain.RoleClient {
 		go func(project, client, filename string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			_ = a.WhatsApp.SendResourceAlert(ctx, project, client, filename)
-		}(p.Name, u.Name, header.Filename)
+		}(p.Name, u.Name, fileName)
 		redirectMsg(w, r, back, "Archivo subido y administrador notificado")
 		return
 	}
@@ -1009,10 +1089,6 @@ func (a *App) proposalReturnPath(r *http.Request, projectID int64) string {
 
 func (a *App) workspacePath(projectID int64, section string) string {
 	return "/admin/projects/" + strconv.FormatInt(projectID, 10) + "/" + section
-}
-
-func (a *App) resourcePath(projectID int64) string {
-	return "/admin/projects/" + strconv.FormatInt(projectID, 10) + "/resources"
 }
 
 func remainingBase(baseCost float64, paidBase any) float64 {
